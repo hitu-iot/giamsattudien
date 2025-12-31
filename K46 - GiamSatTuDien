@@ -1,0 +1,289 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include "DHT.h"
+#include <PZEM004Tv30.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SH110X.h>
+#include <WiFi.h>
+#include <WebServer.h>
+
+// ===================== WIFI =====================
+const char* ssid     = "HIU";      // <<--- SUA LAI
+const char* password = "00000000"; // <<--- SUA LAI
+
+WebServer server(80);
+
+// ===================== DHT22 (AM2302) =====================
+#define DHTPIN   7
+#define DHTTYPE  DHT22
+DHT dht(DHTPIN, DHTTYPE);
+
+// ===================== PZEM-004T-100A =====================
+// TTL: 5V, RX, TX, GND
+#define PZEM_RX  17  // ESP RX  (noi TX PZEM)
+#define PZEM_TX  18  // ESP TX  (noi RX PZEM)
+
+HardwareSerial PZEMSerial(1);
+PZEM004Tv30 pzem(PZEMSerial, PZEM_RX, PZEM_TX);
+
+// ===================== OLED SH1106 SPI =====================
+#define SCREEN_WIDTH  128
+#define SCREEN_HEIGHT 64
+
+#define OLED_MOSI  13   // D1 / SDA
+#define OLED_CLK   12   // D0 / SCL
+#define OLED_DC    9
+#define OLED_CS    10
+#define OLED_RESET 8
+
+Adafruit_SH1106G display(SCREEN_WIDTH, SCREEN_HEIGHT,
+                         &SPI, OLED_DC, OLED_RESET, OLED_CS);
+
+// ===================== BIEN TOAN CUC =====================
+float nhietDo  = NAN;
+float doAm     = NAN;
+float dienAp   = NAN;
+float dongDien = NAN;
+float congSuat = NAN;
+float cosPhi   = NAN;
+
+// (sau nay co the dung de doc trang thai relay)
+bool quatOn    = false;
+bool khanCapOn = false;
+
+// Timer cap nhat
+unsigned long lanCuoiDocDHT   = 0;
+unsigned long lanCuoiDocPZEM  = 0;
+unsigned long lanCuoiOLED     = 0;
+
+// Chu ky (ms)
+const unsigned long CHU_KY_DHT   = 2000; // DHT22: ~2s
+const unsigned long CHU_KY_PZEM  = 200;  // PZEM: 0.2s
+const unsigned long CHU_KY_OLED  = 200;  // OLED: 0.2s
+
+void khoiDongOLED();
+void capNhatOLED();
+void docDHT();
+void docPZEM();
+void handleStatus();
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  Serial.println("\nKhoi dong he thong tu dien...");
+
+  // DHT22
+  dht.begin();
+
+  // PZEM
+  PZEMSerial.begin(9600, SERIAL_8N1, PZEM_RX, PZEM_TX);
+  Serial.print("PZEM address: 0x");
+  Serial.println(pzem.getAddress(), HEX);
+
+  // OLED
+  khoiDongOLED();
+
+  // WIFI
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  Serial.print("Dang ket noi WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+  Serial.print("Da ket noi. IP ESP32-S3: ");
+  Serial.println(WiFi.localIP());
+
+  // HTTP server
+  server.on("/api/status", HTTP_GET, handleStatus);
+  server.on("/", HTTP_GET, []() {
+    server.send(200, "text/plain",
+                "ESP32S3 Tu dien - dung /api/status de doc thong so");
+  });
+  server.begin();
+  Serial.println("HTTP server da khoi dong (port 80).");
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // Xu ly request HTTP
+  server.handleClient();
+
+  // ==== DOC DHT22 ====
+  if (now - lanCuoiDocDHT >= CHU_KY_DHT) {
+    lanCuoiDocDHT = now;
+    docDHT();
+  }
+
+  // ==== DOC PZEM ====
+  if (now - lanCuoiDocPZEM >= CHU_KY_PZEM) {
+    lanCuoiDocPZEM = now;
+    docPZEM();
+  }
+
+  // ==== CAP NHAT OLED ====
+  if (now - lanCuoiOLED >= CHU_KY_OLED) {
+    lanCuoiOLED = now;
+    capNhatOLED();
+  }
+
+  delay(5);
+}
+
+// ===================== OLED =====================
+
+void khoiDongOLED() {
+  SPI.begin(OLED_CLK, -1, OLED_MOSI, OLED_CS);
+
+  if (!display.begin(0, true)) {
+    Serial.println("Khong khoi tao duoc OLED SH1106!");
+    for (;;);
+  }
+
+  display.clearDisplay();
+  display.setTextColor(SH110X_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  display.println("He thong tu dien");
+  display.println("DHT22 + PZEM004T");
+  display.display();
+  delay(1500);
+}
+
+void capNhatOLED() {
+  display.clearDisplay();
+
+  // Tat ca set size = 2 cho dong to, can bang
+  display.setTextSize(2);
+
+  // Dong 1: Nhiet do
+  display.setCursor(0, 0);
+  display.print("Nhiet ");
+  if (!isnan(nhietDo))
+    display.print(nhietDo, 1);
+  else
+    display.print("--");
+  display.print("C");
+
+  // Dong 2: Do am
+  display.setCursor(0, 16);
+  display.print("Doam ");
+  if (!isnan(doAm))
+    display.print(doAm, 0);
+  else
+    display.print("--");
+  display.print("%");
+
+  // Dong 3: Dien ap & Dong
+  display.setCursor(0, 32);
+  if (!isnan(dienAp)) {
+    display.print("U");
+    display.print(dienAp, 0);
+    display.print("V ");
+  } else {
+    display.print("U--V ");
+  }
+
+  if (!isnan(dongDien)) {
+    display.print("I");
+    display.print(dongDien, 1);
+    display.print("A");
+  } else {
+    display.print("I--A");
+  }
+
+  // Dong 4: Cong suat & cos
+  display.setCursor(0, 48);
+  display.print("P");
+  if (!isnan(congSuat))
+    display.print(congSuat, 0);
+  else
+    display.print("--");
+  display.print("W ");
+
+  display.print("c");
+  if (!isnan(cosPhi))
+    display.print(cosPhi, 2);
+  else
+    display.print("--");
+
+  display.display();
+}
+
+// ===================== DOC CAM BIEN =====================
+
+void docDHT() {
+  float h = dht.readHumidity();
+  float t = dht.readTemperature(); // do C
+
+  if (isnan(h) || isnan(t)) {
+    Serial.println("Khong doc duoc DHT22!");
+    return;
+  }
+
+  nhietDo = t;
+  doAm    = h;
+
+  Serial.print("[DHT22] T=");
+  Serial.print(nhietDo);
+  Serial.print("C  H=");
+  Serial.print(doAm);
+  Serial.println("%");
+}
+
+void docPZEM() {
+  float v  = pzem.voltage();   // V
+  float i  = pzem.current();   // A
+  float p  = pzem.power();     // W
+  float pf = pzem.pf();        // he so cong suat
+
+  if (!isnan(v))  dienAp   = v;
+  if (!isnan(i))  dongDien = i;
+  if (!isnan(p))  congSuat = p;
+  if (!isnan(pf)) cosPhi   = pf;
+
+  Serial.print("[PZEM] U=");
+  Serial.print(dienAp);
+  Serial.print("V I=");
+  Serial.print(dongDien);
+  Serial.print("A P=");
+  Serial.print(congSuat);
+  Serial.print("W cos=");
+  Serial.println(cosPhi);
+}
+
+// ===================== HTTP /api/status =====================
+
+void handleStatus() {
+  String json = "{";
+
+  json += "\"nhietDo\":";
+  if (isnan(nhietDo)) json += "null"; else json += String(nhietDo, 1);
+
+  json += ",\"doAm\":";
+  if (isnan(doAm)) json += "null"; else json += String(doAm, 0);
+
+  json += ",\"dienAp\":";
+  if (isnan(dienAp)) json += "null"; else json += String(dienAp, 1);
+
+  json += ",\"dongDien\":";
+  if (isnan(dongDien)) json += "null"; else json += String(dongDien, 2);
+
+  json += ",\"congSuat\":";
+  if (isnan(congSuat)) json += "null"; else json += String(congSuat, 1);
+
+  json += ",\"cosPhi\":";
+  if (isnan(cosPhi)) json += "null"; else json += String(cosPhi, 2);
+
+  json += ",\"quatDangBat\":";
+  json += quatOn ? "true" : "false";
+
+  json += ",\"relayKhanCapDangBat\":";
+  json += khanCapOn ? "true" : "false";
+
+  json += "}";
+
+  server.send(200, "application/json", json);
+}
